@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>差旅明細整理系統 v7.2.6</title>
+    <title>差旅明細整理系統 v7.2.7</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -1028,7 +1028,7 @@
     <header class="app-header">
         <div class="app-header-top">
             <h1>差旅明細整理系統</h1>
-            <span class="app-version">v7.2.6</span>
+            <span class="app-version">v7.2.7</span>
         </div>
         <div class="app-flow">
             會計室信件<span class="sep">›</span>旅費彙整表.xls<span class="sep">›</span>上傳<span class="sep">›</span>選衛生所<span class="sep">›</span>匯出 Excel
@@ -2151,6 +2151,39 @@ function extractVoucherDetail(sheet, sheetName, fileLabel) {
     if (office && !office.includes('衛生所')) office += '衛生所';
     if (!office) office = '(傳票明細)';
 
+    // v7.2.7：多所合併傳票（如第11次 分頁12 基本救命術）——每人一列、金額拆在 百萬…元 各欄、
+    //   「各單位小計」為各所合併儲存格、衛生所寫在「備註」欄（歸仁區(9/11)）。
+    //   偵測到備註欄多數列為「XX區」時，逐列取備註當衛生所、金額由位數欄組回，不再用小計欄（合併展開後每人都會拿到全所小計）。
+    let noteCol = -1, yuanCol = -1, digitStart = -1;
+    for (let r = 0; r < Math.min(nrows, 12); r++) {
+        getRow(sheet, r).forEach((v, c) => {
+            const s = String(v).replace(/\s/g, '');
+            if (s === '備註') noteCol = c;
+            if (s === '百萬' && digitStart < 0) digitStart = c;
+            if (s === '元' && digitStart >= 0 && c > digitStart && yuanCol < 0) yuanCol = c;
+        });
+    }
+    if (noteCol >= 0 && digitStart >= 0 && yuanCol > digitStart) {
+        const distRe = /^([一-鿿]{1,3}[區鄉市])/;
+        const dataRows = [];
+        for (let r = startRow; r < nrows; r++) {
+            const row = getRow(sheet, r);
+            const person = String(row[0] || '').trim();
+            if (!person || isSkipRow(row)) continue;
+            dataRows.push({ r, row, person, dist: String(row[noteCol] || '').replace(/\s/g, '').match(distRe)?.[1] || '' });
+        }
+        if (dataRows.length && dataRows.filter(d => d.dist).length >= dataRows.length * 0.8) {
+            dataRows.forEach(({ r, row, person, dist }) => {
+                let amount = 0;
+                for (let c = digitStart; c <= yuanCol; c++) amount += Math.round(safeFloat(row[c])) * Math.pow(10, yuanCol - c);
+                if (amount <= 0) return;
+                const note = String(row[noteCol] || '').trim();
+                pushSplitRecords(records, { office: dist ? dist + '衛生所' : '', sheet: sheetName, type: '差旅費', reason: note || purpose, _rawNote: `${person} ${amount} ${note}`, _sourceRow: r + 1 }, person, amount);
+            });
+            return records;
+        }
+    }
+
     for (let r = startRow; r < nrows; r++) {
         const row = getRow(sheet, r);
         if (isSkipRow(row)) continue;
@@ -2408,6 +2441,60 @@ function extractExpenseReportSheet(sheet, sheetName, summaryPurpose) {
 //            列1 用途；列2+ 為 z01..Z37（[0]z碼 [1]衛生所 [2..]各類別金額）。
 // 只回補「明細分頁存在但 0 筆」的類別 → 不與正常分頁(如 cat2/cat3)重複計算。
 // 回補的紀錄無領受人姓名（來源本就無），列為個人小計待補。
+// v7.2.7：彙總表（第一頁「115年衛生所第N次撥款…匯款明細」）核對。
+//   表頭列含「1.疾管科…12.醫事科…合計」，資料列 z01~Z37；以 z 碼對所、以欄首數字對分頁（records._sheetNo）。
+function checkAgainstSummary(sheet, records) {
+    const nrows = sheetRows(sheet);
+    let hdrRow = -1, totalCol = -1;
+    const catCols = [];
+    for (let r = 0; r < Math.min(nrows, 6) && hdrRow < 0; r++) {
+        const cells = getRow(sheet, r).map(v => String(v == null ? '' : v).replace(/\s/g, ''));
+        const tc = cells.indexOf('合計');
+        if (tc < 0) continue;
+        hdrRow = r; totalCol = tc;
+        cells.forEach((s, c) => { const m = s.match(/^(\d+)[.．、]/); if (m) catCols.push({ col: c, no: m[1] }); });
+    }
+    if (hdrRow < 0) return null;
+
+    const parsedBy = {}, parsedCat = {};
+    records.forEach(r => {
+        parsedBy[r.office] = (parsedBy[r.office] || 0) + r.amount;
+        const k = r.office + '|' + (r._sheetNo || '');
+        parsedCat[k] = (parsedCat[k] || 0) + r.amount;
+    });
+
+    const offices = [];
+    const seen = new Set();
+    for (let r = hdrRow + 1; r < nrows; r++) {
+        const row = getRow(sheet, r);
+        const zc = row.map(v => String(v == null ? '' : v).trim()).find(s => /^z\d{2}$/i.test(s));
+        if (!zc) continue;
+        const office = OFFICE_CODE_MAP[zc.toLowerCase()];
+        if (!office || seen.has(office)) continue;
+        seen.add(office);
+        const summary = Math.round(safeFloat(row[totalCol]));
+        const parsed = Math.round(parsedBy[office] || 0);
+        const diffs = [];
+        catCols.forEach(({ col, no }) => {
+            const s = Math.round(safeFloat(row[col]));
+            const p = Math.round(parsedCat[office + '|' + no] || 0);
+            if (s !== p) diffs.push({ no, summary: s, parsed: p });
+        });
+        offices.push({ office, summary, parsed, ok: summary === parsed, diffs });
+    }
+    // 跑出來有金額、但彙總表沒有這個所（例如歸不到所的「(傳票明細)」）
+    Object.keys(parsedBy).forEach(o => {
+        if (!seen.has(o) && Math.round(parsedBy[o])) offices.push({ office: o, summary: 0, parsed: Math.round(parsedBy[o]), ok: false, diffs: [] });
+    });
+    const byOffice = {};
+    offices.forEach(o => { byOffice[o.office] = o; });
+    return {
+        offices, byOffice,
+        grandSummary: offices.reduce((s, o) => s + o.summary, 0),
+        grandParsed: offices.reduce((s, o) => s + o.parsed, 0)
+    };
+}
+
 function backfillFromSummarySheet(summarySheet, recordCountBySheet) {
     if (!summarySheet) return [];
     const nrows = sheetRows(summarySheet);
@@ -2546,6 +2633,7 @@ function processFile(file) {
                 });
             }
 
+            let summarySheet = null;   // v7.2.7：第一頁「彙總表」供各所金額核對
             wb.SheetNames.forEach((name, idx) => {
                 const sheet = wb.Sheets[name];
 
@@ -2563,6 +2651,7 @@ function processFile(file) {
 
                 const type = detectSheetType(sheet, name, idx);
                 if (type === 'empty') return;
+                if (type === 'summary' && !summarySheet) summarySheet = sheet;
 
                 // 多分頁自產檔：只讀主 sheet，其餘全部略過（避免重複計算）
                 if (selfMultiSheet && name !== selfMainSheet) {
@@ -2579,6 +2668,8 @@ function processFile(file) {
                 else if (type === 'voucher_detail') recs = extractVoucherDetail(sheet, name);
                 else if (type === 'self_output') recs = extractSelfOutput(sheet, name);
 
+                const sheetNo = String(name).trim().match(/^(\d+)/)?.[1];
+                if (sheetNo) recs.forEach(r => { r._sheetNo = sheetNo; });
                 allRecords.push(...recs);
                 if (recs.length > 0 || type === 'summary')
                     addLog(`   [${idx}] ${name} → ${typeLabels[type] || type} (${recs.length} 筆)`);
@@ -2658,6 +2749,18 @@ function processFile(file) {
                 addLog(`金額自檢通過：原始 ${grandSource.toLocaleString()} = 明細 ${grandTotal.toLocaleString()} = 個人小計 ${grandPerson.toLocaleString()}`);
             }
 
+            // v7.2.7：與第一頁彙總表核對（各所合計、各分頁欄）
+            const summaryCheck = summarySheet ? checkAgainstSummary(summarySheet, validRecords) : null;
+            if (summaryCheck) {
+                const bad = summaryCheck.offices.filter(o => !o.ok);
+                if (bad.length) {
+                    addLog(`⚠ 與彙總表不符 ${bad.length} 所：`);
+                    bad.forEach(o => addLog(`  ${o.office}: 彙總表 ${o.summary.toLocaleString()} / 跑出 ${o.parsed.toLocaleString()}（${o.diffs.map(d => `分頁${d.no} 表${d.summary}≠${d.parsed}`).join('、')}）`));
+                } else {
+                    addLog(`彙總表核對通過：${summaryCheck.offices.length} 所金額皆一致，總計 ${summaryCheck.grandSummary.toLocaleString()}`);
+                }
+            }
+
             if (validRecords.length === 0) {
                 addLog('未偵測到有效資料');
                 setPct(100);
@@ -2687,6 +2790,7 @@ function processFile(file) {
                 personByOffice,
                 grandSource,
                 grandPerson,
+                summaryCheck,
                 fileName: file.name.replace(/\.(xlsx?|csv)$/i, '').replace(/^[\d,]+元/, ''),
                 fileTitle: extractFileTitle(file.name),
                 wb  // 保留原始 workbook 供下載用
@@ -3053,11 +3157,29 @@ function filterByOffice() {
         ? `<span class="recon-ok">● 原始=明細=個人小計 均為 ${detailAmt.toLocaleString()} 元</span>`
         : `<span class="recon-fail">■ 三方金額不一致 → 原始 ${sourceAmt.toLocaleString()} / 明細 ${detailAmt.toLocaleString()} / 個人小計 ${personAmt.toLocaleString()}</span>`;
 
+    // v7.2.7：與第一頁彙總表核對
+    let summaryBadge = '';
+    const sc = resultData.summaryCheck;
+    if (sc) {
+        if (office) {
+            const o = sc.byOffice[office];
+            const sAmt = o ? o.summary : 0;
+            summaryBadge = Math.round(total) === sAmt
+                ? `<br><span class="recon-ok">● 與彙總表一致 ${sAmt.toLocaleString()} 元</span>`
+                : `<br><span class="recon-fail">■ 與彙總表不符 → 彙總表 ${sAmt.toLocaleString()} / 跑出 ${Math.round(total).toLocaleString()}（差 ${(sAmt - Math.round(total)).toLocaleString()}）${o && o.diffs.length ? '：' + o.diffs.map(d => `分頁${d.no} 表 ${d.summary.toLocaleString()} ≠ ${d.parsed.toLocaleString()}`).join('、') : ''}</span>`;
+        } else {
+            const bad = sc.offices.filter(o => !o.ok);
+            summaryBadge = bad.length === 0
+                ? `<br><span class="recon-ok">● 與彙總表一致：${sc.offices.length} 所逐所相符，總計 ${sc.grandSummary.toLocaleString()} 元</span>`
+                : `<br><span class="recon-fail">■ 與彙總表不符 ${bad.length} 所（彙總表 ${sc.grandSummary.toLocaleString()} / 跑出 ${sc.grandParsed.toLocaleString()}）：${bad.map(o => `${o.office} ${o.summary.toLocaleString()}≠${o.parsed.toLocaleString()}`).join('、')}</span>`;
+        }
+    }
+
     // 資訊列
     document.getElementById('selectedInfo').style.display = 'block';
     document.getElementById('selectedInfo').innerHTML = office
-        ? `<strong>${office}</strong>　共 <strong>${records.length}</strong> 筆，合計 <strong>${total.toLocaleString()}</strong> 元<br>${checkBadge}`
-        : `全部衛生所　共 <strong>${records.length}</strong> 筆<br>${checkBadge}`;
+        ? `<strong>${office}</strong>　共 <strong>${records.length}</strong> 筆，合計 <strong>${total.toLocaleString()}</strong> 元<br>${checkBadge}${summaryBadge}`
+        : `全部衛生所　共 <strong>${records.length}</strong> 筆<br>${checkBadge}${summaryBadge}`;
 
     // 明細表
     document.getElementById('detailCard').style.display = 'block';
