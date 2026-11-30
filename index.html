@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>差旅明細整理系統 v7.2.8</title>
+    <title>差旅明細整理系統 v7.2.9</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -1028,7 +1028,7 @@
     <header class="app-header">
         <div class="app-header-top">
             <h1>差旅明細整理系統</h1>
-            <span class="app-version">v7.2.8</span>
+            <span class="app-version">v7.2.9</span>
         </div>
         <div class="app-flow">
             會計室信件<span class="sep">›</span>旅費彙整表.xls<span class="sep">›</span>上傳<span class="sep">›</span>選衛生所<span class="sep">›</span>匯出 Excel
@@ -3007,7 +3007,7 @@ async function autoFillNames(){
                     const named = rows.filter(r=>r && r.name && String(r.name).trim());
                     const res = applyOcrRows(named, ocrSheet);
                     let msg = '✅ 辨識 '+rows.length+' 列、自動補上 '+res.filled+' 人。';
-                    if(res.guessed && res.guessed.length) msg += ' 🔁 掃描件所名疑印錯、依金額推定：'+res.guessed.join('、')+'（請核對）';
+                    if(res.guessed && res.guessed.length) msg += ' 🔁 掃描件所名/金額疑有誤、依彙整表金額推定：'+res.guessed.join('、')+'（請核對）';
                     if(res.flagged.length) msg += ' ⚠️ '+res.flagged.length+' 所金額對不上彙整表、未套用：'+res.flagged.join('、');
                     ocrSetStatus(msg+'　<b style="color:#b45309">姓名僅供參考，請對照上方原圖確認。</b>'); renderOcrPanel();
                 } catch(e){ ocrSetStatus('辨識失敗：'+e.message+'（可對照上方原圖、在下方格子手動補）'); renderOcrPanel(); }
@@ -3045,16 +3045,40 @@ function _matchOcrRows(ocrRows, officeOf, onlySheet){
         filled+=people.length;
     };
     const orphan=[];   // OCR 群組的衛生所在回補列裡根本不存在（掃描件把所名印錯）
+    const mismatch=[]; // 該所有回補列但 OCR 加總對不上
     Object.keys(byOffice).forEach(office=>{
         const people=byOffice[office];
         const sum=people.reduce((s,p)=>s+p.amount,0);
         const idx=records.findIndex(r=>r._backfill && inSheet(r) && !r.person && r.office===office && Math.abs((r.amount||0)-sum)<0.5);
         if(idx<0){
             if(!records.some(r=>r._backfill && inSheet(r) && r.office===office)) orphan.push({office, people, sum});
-            else flagged.push(short(office)+'(OCR加總'+sum+')');
+            else mismatch.push({office, people, sum});
             return;
         }
         applyTo(idx, office, people);
+    });
+    // v7.2.9：金額對不上的所——該所「唯一一筆」待補回補列的索引（找不到或不只一筆回 -1）
+    const rowOf = office => { const c=[]; records.forEach((r,i)=>{ if(r._backfill && inSheet(r) && !r.person && r.office===office) c.push(i); }); return c.length===1?c[0]:-1; };
+    // ① OCR 把某人歸到上/下一列的所（1151130 分頁3 南化張惠君被讀成楠西）：
+    //    孤兒群組加總恰等於「唯一一所」的差額(彙整表−該所OCR加總) → 併回該所
+    for(let k=orphan.length-1;k>=0;k--){
+        const og=orphan[k];
+        const hit=mismatch.filter(m=>{ const i=rowOf(m.office); return i>=0 && Math.abs((records[i].amount||0)-m.sum-og.sum)<0.5; });
+        if(hit.length!==1) continue;
+        const m=hit[0];
+        applyTo(rowOf(m.office), m.office, m.people.concat(og.people));
+        guessed.push(short(og.office)+'→'+short(m.office)+'('+og.people.map(p=>p.name).join('、')+' '+og.sum+')');
+        mismatch.splice(mismatch.indexOf(m),1); orphan.splice(k,1);
+    }
+    // ② 該所掃描件只有 1 人、金額讀錯（1151130 分頁2 北區 44 手寫加印章被讀成 441）：
+    //    姓名照用、金額以彙整表為準
+    mismatch.forEach(m=>{
+        const i=rowOf(m.office);
+        if(m.people.length===1 && i>=0){
+            const amt=records[i].amount;
+            applyTo(i, m.office, [{name:m.people[0].name, amount:amt}]);
+            guessed.push(short(m.office)+' '+m.people[0].name+'(掃描讀成'+m.sum+'、依彙整表 '+amt+')');
+        } else flagged.push(short(m.office)+'(OCR加總'+m.sum+')');
     });
     // v7.2.4：所名印錯的群組——加總恰等於「唯一一筆」尚無名字的回補列時，依金額推定套到該所
     //         （1150910 分頁5 掃描件 36/37 三列印「安南」，彙整表只有安平 180）
