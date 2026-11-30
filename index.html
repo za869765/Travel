@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>差旅明細整理系統 v7.2.7</title>
+    <title>差旅明細整理系統 v7.2.8</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -1028,7 +1028,7 @@
     <header class="app-header">
         <div class="app-header-top">
             <h1>差旅明細整理系統</h1>
-            <span class="app-version">v7.2.7</span>
+            <span class="app-version">v7.2.8</span>
         </div>
         <div class="app-flow">
             會計室信件<span class="sep">›</span>旅費彙整表.xls<span class="sep">›</span>上傳<span class="sep">›</span>選衛生所<span class="sep">›</span>匯出 Excel
@@ -2326,7 +2326,8 @@ function extractExpenseReportSheet(sheet, sheetName, summaryPurpose) {
             let oc = -1, pc = -1;
             for (let c = 3; c < texts.length - 1; c++) {
                 if (texts[c] !== '衛生所' && !texts[c].includes('所別')) continue;
-                const p = [c + 1, c + 2].find(k => texts[k] === '領受人' || texts[k] === '姓名');
+                // v7.2.8：表頭寫「受領人」（1151130 分頁1 I:N）也認
+                const p = [c + 1, c + 2].find(k => texts[k] === '領受人' || texts[k] === '受領人' || texts[k] === '姓名');
                 if (p !== undefined) { oc = c; pc = p; break; }
             }
             if (oc >= 0) {
@@ -2336,7 +2337,7 @@ function extractExpenseReportSheet(sheet, sheetName, summaryPurpose) {
                 for (let c = pc + 1; c < Math.min(texts.length, pc + 8); c++) {
                     const s = texts[c];
                     if (s === '金額') { amountCol = c; }
-                    else if (amountCol < 0 && (s === '總計' || s === '合計')) amountCol = c;
+                    else if (amountCol < 0 && (s === '總計' || s === '合計' || s === '應領金額')) amountCol = c;
                     if (s.includes('備註')) noteCol = c;
                 }
                 if (amountCol < 0) amountCol = pc + 2;
@@ -2370,7 +2371,7 @@ function extractExpenseReportSheet(sheet, sheetName, summaryPurpose) {
         let sOfficeCol = -1, sPersonCol = -1, sAmountCol = -1;
         texts.forEach((s, c) => {
             if (s === '衛生所' || s.includes('所別')) sOfficeCol = c;
-            if (s === '領受人' || s === '姓名') sPersonCol = c;
+            if (s === '領受人' || s === '受領人' || s === '姓名') sPersonCol = c;
             if (s === '金額' && sAmountCol < 0) sAmountCol = c;
         });
         if (sOfficeCol >= 0 && sPersonCol >= 0 && sAmountCol >= 0) {
@@ -2400,7 +2401,7 @@ function extractExpenseReportSheet(sheet, sheetName, summaryPurpose) {
             texts.forEach((s, c) => {
                 if (s === '鄉鎮別' || s.includes('衛生所')) officeCol = c;
                 if (s === '金額') amountCol = c;
-                if (s === '領款人' || s === '領受人' || s === '姓名') personCol = c;
+                if (s === '領款人' || s === '領受人' || s === '受領人' || s === '姓名') personCol = c;
             });
             break;
         }
@@ -2986,20 +2987,25 @@ async function autoFillNames(){
         /* cat1 + cat5：內嵌「人名掃描圖」都自動送後端 Gemini pro 辨識（cat4 由 Excel 處理）
            v7.1.7（原 v6.10.7）：cat4 純掃描檔（分頁4無儲存格、Y:AA 拆不出）時，其掃描圖也送 OCR
            v7.1.8：splitPersons 三修 — 日期頓號日序列清除（5/19、20、21）、*N次=同人N趟、佔位符黏殘渣容錯（修 866.5 小數與三方差 15 元） */
-        const ocrImgs = [...(sheetImgs['1']||[]), ...(cat4FromExcel ? [] : (sheetImgs['4']||[])), ...(sheetImgs['5']||[])];
+        /* v7.2.8：不再寫死分頁 1/4/5——哪個分頁還有待補姓名的回補列，就送那個分頁的掃描圖
+           （1151130 分頁2、3 純掃描、受領人在圖上卻沒送辨識）；結果只套到同分頁的回補列 */
+        const sheetRemain = s => remain().some(r=>String(r._backfillSheet||'').trim()===s);
+        const ocrImgs = [];
+        Object.keys(sheetImgs).forEach(nm=>{ const s=nm.trim(); if(sheetRemain(s)) sheetImgs[nm].forEach(path=>{ if(files[path]) ocrImgs.push({sheet:s, path}); }); });
         const office = (document.getElementById('officeSelect')||{}).value || '(全部)';
         if(ocrImgs.length) showOcrOverlay('辨識內嵌掃描圖中…（共 '+ocrImgs.length+' 張）');
         try {
             let _i=0;
-            for(const path of ocrImgs){
-                if(!files[path]) continue;
+            for(const {sheet:ocrSheet, path} of ocrImgs){
                 _i++;
+                if(!sheetRemain(ocrSheet)) continue;   // 該分頁已補齊，剩下的圖不必再送
                 try {
+                    _ocrOvStart=Date.now();   // 120 秒上限改為每張圖各自計時
                     setOcrOverlay('辨識內嵌掃描圖中…（第 '+_i+'/'+ocrImgs.length+' 張，每張約 30–45 秒）'); ocrSetStatus('🔍 辨識中…'); renderOcrPanel();
                     const b64 = bytesToB64(files[path]);
                     const rows = await backendOcr(b64, /\.png$/i.test(path)?'image/png':'image/jpeg', office);
                     const named = rows.filter(r=>r && r.name && String(r.name).trim());
-                    const res = applyOcrRows(named);
+                    const res = applyOcrRows(named, ocrSheet);
                     let msg = '✅ 辨識 '+rows.length+' 列、自動補上 '+res.filled+' 人。';
                     if(res.guessed && res.guessed.length) msg += ' 🔁 掃描件所名疑印錯、依金額推定：'+res.guessed.join('、')+'（請核對）';
                     if(res.flagged.length) msg += ' ⚠️ '+res.flagged.length+' 所金額對不上彙整表、未套用：'+res.flagged.join('、');
@@ -3013,18 +3019,20 @@ async function autoFillNames(){
 /* 用 OCR 結果把「待補姓名的彙整表回補列」拆成逐人列（金額對不上彙整表者不套用） */
 // v7.2.3：掃描件的衛生所名可能印錯（1150910 分頁5 編號 37 三列印成「安南」，實為安平），
 //         OCR 另回傳 code(編號欄)；依「衛生所名」與「編號→z-code」各對照一次，採命中較多者
-function applyOcrRows(ocrRows){
+// v7.2.8：onlySheet 有值時只套到該分頁的回補列（同一所在多個分頁都有金額時不套錯頁）
+function applyOcrRows(ocrRows, onlySheet){
     const byName = r => resolveOffice(String(r.office||''));
     const byCode = r => { const n=parseInt(r.code,10); const o=(n>=1&&n<=37)?OFFICE_CODE_MAP['z'+String(n).padStart(2,'0')]:''; return o||byName(r); };
     const hasCode = ocrRows.some(r=>parseInt(r.code,10)>=1);
-    const a = _matchOcrRows(ocrRows, byName);
+    const a = _matchOcrRows(ocrRows, byName, onlySheet);
     if(!hasCode){ rerenderWithRecords(a.records); return { filled:a.filled, flagged:a.flagged, guessed:a.guessed }; }
-    const b = _matchOcrRows(ocrRows, byCode);
+    const b = _matchOcrRows(ocrRows, byCode, onlySheet);
     const best = (b.filled>a.filled) ? b : a;
     rerenderWithRecords(best.records);
     return { filled:best.filled, flagged:best.flagged, guessed:best.guessed };
 }
-function _matchOcrRows(ocrRows, officeOf){
+function _matchOcrRows(ocrRows, officeOf, onlySheet){
+    const inSheet = r => !onlySheet || String(r._backfillSheet||'').trim()===onlySheet;
     const records = resultData.allRecords.slice();
     const byOffice = {};
     ocrRows.forEach(r=>{ const o=officeOf(r); const a=parseFloat(String(r.amount).replace(/,/g,''))||0; if(!o||!a) return; (byOffice[o]=byOffice[o]||[]).push({name:String(r.name||'').trim(), amount:a}); });
@@ -3032,7 +3040,7 @@ function _matchOcrRows(ocrRows, officeOf){
     const short = o => o.replace('區衛生所','').replace('衛生所','');
     const applyTo = (idx, office, people) => {
         const base=records[idx];
-        const split=people.map(p=>({ office, person:p.name, amount:p.amount, sheet:base.sheet, type:base.type, reason:base.reason, _srcAmount:p.amount, _backfill:true, _ocr:true, _ocrId:'o'+(oid++) }));
+        const split=people.map(p=>({ office, person:p.name, amount:p.amount, sheet:base.sheet, type:base.type, reason:base.reason, _srcAmount:p.amount, _backfill:true, _backfillSheet:base._backfillSheet, _ocr:true, _ocrId:'o'+(oid++) }));
         records.splice(idx,1,...split);
         filled+=people.length;
     };
@@ -3040,9 +3048,9 @@ function _matchOcrRows(ocrRows, officeOf){
     Object.keys(byOffice).forEach(office=>{
         const people=byOffice[office];
         const sum=people.reduce((s,p)=>s+p.amount,0);
-        const idx=records.findIndex(r=>r._backfill && !r.person && r.office===office && Math.abs((r.amount||0)-sum)<0.5);
+        const idx=records.findIndex(r=>r._backfill && inSheet(r) && !r.person && r.office===office && Math.abs((r.amount||0)-sum)<0.5);
         if(idx<0){
-            if(!records.some(r=>r._backfill && r.office===office)) orphan.push({office, people, sum});
+            if(!records.some(r=>r._backfill && inSheet(r) && r.office===office)) orphan.push({office, people, sum});
             else flagged.push(short(office)+'(OCR加總'+sum+')');
             return;
         }
@@ -3051,7 +3059,7 @@ function _matchOcrRows(ocrRows, officeOf){
     // v7.2.4：所名印錯的群組——加總恰等於「唯一一筆」尚無名字的回補列時，依金額推定套到該所
     //         （1150910 分頁5 掃描件 36/37 三列印「安南」，彙整表只有安平 180）
     orphan.forEach(({office, people, sum})=>{
-        const cands=[]; records.forEach((r,i)=>{ if(r._backfill && !r.person && Math.abs((r.amount||0)-sum)<0.5) cands.push(i); });
+        const cands=[]; records.forEach((r,i)=>{ if(r._backfill && inSheet(r) && !r.person && Math.abs((r.amount||0)-sum)<0.5) cands.push(i); });
         if(cands.length!==1){ flagged.push(short(office)+'(OCR加總'+sum+')'); return; }
         const target=records[cands[0]].office;
         applyTo(cands[0], target, people);
