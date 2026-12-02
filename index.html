@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>差旅明細整理系統 v7.2.9</title>
+    <title>差旅明細整理系統 v7.3.0</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -1028,7 +1028,7 @@
     <header class="app-header">
         <div class="app-header-top">
             <h1>差旅明細整理系統</h1>
-            <span class="app-version">v7.2.9</span>
+            <span class="app-version">v7.3.0</span>
         </div>
         <div class="app-flow">
             會計室信件<span class="sep">›</span>旅費彙整表.xls<span class="sep">›</span>上傳<span class="sep">›</span>選衛生所<span class="sep">›</span>匯出 Excel
@@ -2273,7 +2273,8 @@ function isExpenseReportFile(wb, filename) {
     }
     if (filename && filename.includes('代辦經費')) return true;
     if (wb.SheetNames.length >= 3) {
-        const numSheets = wb.SheetNames.filter(n => /^\d+$/.test(n.trim())).length;
+        // v7.3.0：分頁名「1龍崎區等…加班費」「2.衛生所辦理…」「4.」也算數字分頁（115年疫苗加班費檔，原本只認純數字）
+        const numSheets = wb.SheetNames.filter(n => /^\d+/.test(n.trim())).length;
         if (numSheets >= 2) {
             const firstSheet = wb.Sheets[wb.SheetNames[0]];
             for (let r = 2; r < Math.min(sheetRows(firstSheet), 6); r++) {
@@ -2306,7 +2307,10 @@ function extractExpenseReportSheet(sheet, sheetName, summaryPurpose) {
     }
 
     // 判斷費用類型（v7.2.2：分頁用途 + 彙整表欄用途 一起看）
-    const typeText = purpose + ' ' + String(summaryPurpose || '');
+    // v7.3.0：再加第 1 列標題——分頁名被 Excel 截在 31 字（「1龍崎區等9區…(陳杏佩等人)新」）、無用途列時，
+    //         「加班」只出現在標題「市預算-…新冠疫苗設站加班費」
+    const titleText = String(getRow(sheet, 0).find(v => String(v || '').trim()) || '');
+    const typeText = purpose + ' ' + String(summaryPurpose || '') + ' ' + titleText;
     let feeType = '差旅費';
     if (typeText.includes('加班')) feeType = '加班費';
     else if (!typeText.includes('交通') && !typeText.includes('差旅') && !typeText.includes('旅費') && !typeText.includes('訪視') && !typeText.includes('都治') && !typeText.includes('檢討')) {
@@ -2370,7 +2374,8 @@ function extractExpenseReportSheet(sheet, sheetName, summaryPurpose) {
         const texts = row.map(v => String(v).replace(/\s/g, '').trim());
         let sOfficeCol = -1, sPersonCol = -1, sAmountCol = -1;
         texts.forEach((s, c) => {
-            if (s === '衛生所' || s.includes('所別')) sOfficeCol = c;
+            // v7.3.0：表頭「編號|單位|姓名|金額|說明」（115年疫苗加班費）的「單位」即衛生所欄
+            if (s === '衛生所' || s.includes('所別') || s === '單位') sOfficeCol = c;
             if (s === '領受人' || s === '受領人' || s === '姓名') sPersonCol = c;
             if (s === '金額' && sAmountCol < 0) sAmountCol = c;
         });
