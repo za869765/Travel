@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>差旅明細整理系統 v7.3.0</title>
+    <title>差旅明細整理系統 v7.3.1</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -1028,7 +1028,7 @@
     <header class="app-header">
         <div class="app-header-top">
             <h1>差旅明細整理系統</h1>
-            <span class="app-version">v7.3.0</span>
+            <span class="app-version">v7.3.1</span>
         </div>
         <div class="app-flow">
             會計室信件<span class="sep">›</span>旅費彙整表.xls<span class="sep">›</span>上傳<span class="sep">›</span>選衛生所<span class="sep">›</span>匯出 Excel
@@ -1792,6 +1792,12 @@ function detectSheetType(sheet, name, idx) {
             return 'travel_list';
     }
 
+    // v7.3.1：表頭「編號|單位|姓名|金額|說明」（115年疫苗加班費檔）→ 交 extractExpenseReportSheet 策略2
+    for (let r = 0; r < Math.min(nrows, 5); r++) {
+        const cells = getRow(sheet, r).map(v => String(v).replace(/\s/g, ''));
+        if (cells.includes('單位') && cells.includes('姓名') && cells.includes('金額')) return 'unit_name_list';
+    }
+
     return 'empty';
 }
 
@@ -2274,7 +2280,10 @@ function isExpenseReportFile(wb, filename) {
     if (filename && filename.includes('代辦經費')) return true;
     if (wb.SheetNames.length >= 3) {
         // v7.3.0：分頁名「1龍崎區等…加班費」「2.衛生所辦理…」「4.」也算數字分頁（115年疫苗加班費檔，原本只認純數字）
-        const numSheets = wb.SheetNames.filter(n => /^\d+/.test(n.trim())).length;
+        // v7.3.1：改回只認純數字分頁名。放寬成「開頭是數字」會把一般撥款彙整表（彙總表＋「1.愛滋加班-2」…）
+        //         誤判成代辦彙整表，印領清冊分頁全部 0 筆（115年第11、12次只剩 66,000 / 138,422）；
+        //         疫苗加班費檔改由 detectSheetType 的 unit_name_list 處理
+        const numSheets = wb.SheetNames.filter(n => /^\d+$/.test(n.trim())).length;
         if (numSheets >= 2) {
             const firstSheet = wb.Sheets[wb.SheetNames[0]];
             for (let r = 2; r < Math.min(sheetRows(firstSheet), 6); r++) {
@@ -2615,7 +2624,7 @@ function processFile(file) {
             const typeLabels = {
                 'overtime_detail': '加班明細', 'overtime_summary': '費用彙整',
                 'travel_detail': '差旅明細', 'travel_traffic': '交通差旅',
-                'travel_list': '旅費清單', 'voucher_detail': '傳票明細', 'summary': '彙總表', 'self_output': '整理總表'
+                'travel_list': '旅費清單', 'voucher_detail': '傳票明細', 'summary': '彙總表', 'self_output': '整理總表', 'unit_name_list': '單位姓名清單'
             };
 
             // 偵測代辦經費彙整表格式
@@ -2673,6 +2682,7 @@ function processFile(file) {
                 else if (type === 'travel_list') recs = extractTravelList(sheet, name);
                 else if (type === 'voucher_detail') recs = extractVoucherDetail(sheet, name);
                 else if (type === 'self_output') recs = extractSelfOutput(sheet, name);
+                else if (type === 'unit_name_list') recs = extractExpenseReportSheet(sheet, name);
 
                 const sheetNo = String(name).trim().match(/^(\d+)/)?.[1];
                 if (sheetNo) recs.forEach(r => { r._sheetNo = sheetNo; });
