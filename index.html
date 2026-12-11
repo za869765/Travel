@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>差旅明細整理系統 v7.3.1</title>
+    <title>差旅明細整理系統 v7.3.2</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -1028,7 +1028,7 @@
     <header class="app-header">
         <div class="app-header-top">
             <h1>差旅明細整理系統</h1>
-            <span class="app-version">v7.3.1</span>
+            <span class="app-version">v7.3.2</span>
         </div>
         <div class="app-flow">
             會計室信件<span class="sep">›</span>旅費彙整表.xls<span class="sep">›</span>上傳<span class="sep">›</span>選衛生所<span class="sep">›</span>匯出 Excel
@@ -1654,7 +1654,9 @@ function cleanSheetName(name) {
     // 去尾部頁碼：愛滋加班-7 → 愛滋加班
     s = s.replace(/[-－]\d+$/, '');
     // 有點的頁碼：2.支援→支援, 13.11-12月→11-12月, 8.1月→1月
-    const dotClean = s.replace(/^\d+\.\s*/, '');
+    // v7.3.2：頁碼只吃 1~2 位＋點或空白——「11030.1106趣味競賽」原本整段 11030 被吃掉剩「1106…」；
+    //         「17 6-9月國健業務會議差旅費 .」原本只去 1 位變「7 6-9月…」
+    const dotClean = s.replace(/^\d{1,2}(\.\s*|\s+)(?=\S)/, '').replace(/\s+\.$/, '');
     if (dotClean !== s) return dotClean;
     // 已經是日期格式則保留不動
     if (/^\d{1,2}\/\d{1,2}/.test(s)) return s;        // M/D, MM/DD
@@ -2458,6 +2460,41 @@ function extractExpenseReportSheet(sheet, sheetName, summaryPurpose) {
 // 回補的紀錄無領受人姓名（來源本就無），列為個人小計待補。
 // v7.2.7：彙總表（第一頁「115年衛生所第N次撥款…匯款明細」）核對。
 //   表頭列含「1.疾管科…12.醫事科…合計」，資料列 z01~Z37；以 z 碼對所、以欄首數字對分頁（records._sheetNo）。
+// v7.3.2：「無姓名」稽核——回到來源列（回補列則掃該明細分頁中有此區名的列）找像人名的字（常見姓開頭、
+//         獨立 2~3 字中文），找到就列為「疑似漏抓姓名」，找不到才算「來源確實無姓名」。
+const AUDIT_SURNAMES = '陳林黃張李王吳劉蔡楊許鄭謝洪郭邱曾廖賴徐周葉蘇莊呂江何蕭羅高潘簡朱鍾游彭詹胡施沈余盧梁趙顏柯翁魏孫戴范方宋鄧杜傅侯曹薛丁卓阮馬董温唐藍石蔣古紀姚連馮歐程湯黄田康姜白汪鄒尤巫鐘涂龔嚴韓袁金童陸夏柳凃邵錢伍倪溫于譚駱熊任甘秦顧毛章史官萬俞雷粘饒張闕凌崔尹孔辛武辜陶段龍韋葛池孟褚殷麥賀賈莫文管關向包丘梅華裴利全樊房佘花安鄞';
+function auditUnknownNames(wb, records) {
+    const districts = new Set(Object.values(OFFICE_CODE_MAP).map(o => String(o).replace(/區?衛生所$/, '')));
+    const findSheet = no => wb.SheetNames.find(n => n.trim() === no || n.trim().match(/^(\d+)/)?.[1] === no);
+    const suspects = [], unchecked = [];
+    let checked = 0;
+    records.filter(r => !r.person).forEach(r => {
+        const sn = r._backfill ? findSheet(r._backfillSheet) : r._rawSheet;
+        const ws = sn && wb.Sheets[sn];
+        if (!ws) { unchecked.push({ office: r.office, sheet: r.sheet, amount: r.amount }); return; }
+        checked++;
+        const dist = String(r.office).replace(/區?衛生所$/, '');
+        let rows = [];
+        if (r._backfill) {
+            for (let i = 0; i < sheetRows(ws); i++) {
+                const row = getRow(ws, i);
+                if (row.some(v => String(v).replace(/\s/g, '').includes(dist))) rows.push(row);
+            }
+        } else if (r._sourceRow) rows = [getRow(ws, r._sourceRow - 1)];
+        if (!rows.length || rows.every(row => !row.some(v => String(v == null ? "" : v).trim()))) { checked--; unchecked.push({ office: r.office, sheet: r.sheet, amount: r.amount }); return; }
+        const hints = new Set();
+        rows.forEach(row => row.forEach(v => {
+            (String(v == null ? '' : v).match(/[一-鿿]+/g) || []).forEach(t => {
+                if (t.length < 2 || t.length > 3 || !AUDIT_SURNAMES.includes(t[0])) return;
+                if (districts.has(t) || /區|所|市|里|科|室|計|元|費|月|日/.test(t)) return;
+                hints.add(t);
+            });
+        }));
+        if (hints.size) suspects.push({ office: r.office, sheet: r.sheet, amount: r.amount, rawSheet: sn, row: r._sourceRow, hints: [...hints] });
+    });
+    return { checked, suspects, unchecked };
+}
+
 function checkAgainstSummary(sheet, records) {
     const nrows = sheetRows(sheet);
     let hdrRow = -1, totalCol = -1;
@@ -2547,7 +2584,7 @@ function backfillFromSummarySheet(summarySheet, recordCountBySheet) {
                 sheet: purpose, type: feeType, reason: purpose,
                 _srcAmount: amount,
                 _rawNote: `彙整表回補（分頁「${sheetName}」無明細）：${office} ${amount} 元`,
-                _sourceRow: r + 1, _backfill: true, _backfillSheet: sheetName,
+                _sourceRow: r + 1, _backfill: true, _backfillSheet: sheetName, _sheetNo: sheetName,
             });
         }
     });
@@ -2654,10 +2691,14 @@ function processFile(file) {
 
                 if (isExpenseReport) {
                     if (idx === 0) {
+                        // v7.3.2：代辦彙整表路徑也要拿第一頁核對（v7.3.0 誤判時這裡沒核對，錯的結果照樣亮綠燈）
+                        if (detectSheetType(sheet, name, 0) === 'summary') summarySheet = sheet;
                         addLog(`   [${idx}] ${name} → 彙整總表 (保留供回補)`);
                         return;
                     }
                     const recs = extractExpenseReportSheet(sheet, name, summaryPurposeBySheet[name.trim()]);
+                    const eNo = String(name).trim().match(/^(\d+)/)?.[1];
+                    recs.forEach(r => { r._rawSheet = name; if (eNo) r._sheetNo = eNo; });   // v7.3.2：無姓名稽核回查來源列＋彙總表逐欄核對
                     sheetRecordCounts[name] = recs.length;   // v6.8.6
                     allRecords.push(...recs);
                     addLog(`   [${idx}] ${name} → 代辦明細 (${recs.length} 筆)`);
@@ -2686,6 +2727,7 @@ function processFile(file) {
 
                 const sheetNo = String(name).trim().match(/^(\d+)/)?.[1];
                 if (sheetNo) recs.forEach(r => { r._sheetNo = sheetNo; });
+                recs.forEach(r => { r._rawSheet = name; });   // v7.3.2：無姓名稽核回查來源列
                 allRecords.push(...recs);
                 if (recs.length > 0 || type === 'summary')
                     addLog(`   [${idx}] ${name} → ${typeLabels[type] || type} (${recs.length} 筆)`);
@@ -2777,6 +2819,29 @@ function processFile(file) {
                 }
             }
 
+            // v7.3.2：檔名開頭金額（「269,664元115年…」）是會計室給的總額，獨立於程式讀檔結果，一併核對
+            const fnAmt = (file.name.match(/^([\d,]+)元/) || [])[1];
+            const fileNameTotal = fnAmt ? parseFloat(fnAmt.replace(/,/g, '')) : null;
+            // 檔案只含少數衛生所（彙總表不到 30 所，如只留佳里的節錄檔）時，檔名金額是全市總額，不拿來比
+            const partialFile = summaryCheck && summaryCheck.offices.length < 30;
+            if (partialFile && fileNameTotal !== null) addLog(`檔名金額 ${fileNameTotal.toLocaleString()} 為全市總額，本檔只含 ${summaryCheck.offices.length} 所，不比對`);
+            if (fileNameTotal !== null && !partialFile) {
+                addLog(Math.round(grandTotal) === Math.round(fileNameTotal)
+                    ? `檔名金額核對通過：${fileNameTotal.toLocaleString()}`
+                    : `⚠ 與檔名金額不符：檔名 ${fileNameTotal.toLocaleString()} / 跑出 ${grandTotal.toLocaleString()}（差 ${(fileNameTotal - grandTotal).toLocaleString()}）`);
+            }
+
+            // v7.3.2：無姓名稽核——回查來源列是否其實有姓名
+            const nameAudit = auditUnknownNames(wb, validRecords);
+            if (nameAudit.suspects.length) {
+                addLog(`⚠ 無姓名中 ${nameAudit.suspects.length} 筆來源列疑似有姓名：`);
+                nameAudit.suspects.forEach(s => addLog(`  ${s.office} ${s.sheet} ${s.amount.toLocaleString()} → ${s.hints.join('、')}`));
+            }
+            if ((nameAudit.unchecked || []).length) addLog(`⚠ 無姓名中 ${nameAudit.unchecked.length} 筆來源無可讀儲存格，無法自動確認`);
+            if (!nameAudit.suspects.length && nameAudit.checked) {
+                addLog(`無姓名稽核通過：${nameAudit.checked} 筆回查來源皆無姓名`);
+            }
+
             if (validRecords.length === 0) {
                 addLog('未偵測到有效資料');
                 setPct(100);
@@ -2807,6 +2872,8 @@ function processFile(file) {
                 grandSource,
                 grandPerson,
                 summaryCheck,
+                fileNameTotal: (summaryCheck && summaryCheck.offices.length < 30) ? null : fileNameTotal,
+                nameAudit,
                 fileName: file.name.replace(/\.(xlsx?|csv)$/i, '').replace(/^[\d,]+元/, ''),
                 fileTitle: extractFileTitle(file.name),
                 wb  // 保留原始 workbook 供下載用
@@ -3135,7 +3202,8 @@ function rerenderWithRecords(records){
     const grandSource=Object.values(sourceByOffice).reduce((s,v)=>s+v,0);
     const grandPerson=Object.values(personByOffice).reduce((s,v)=>s+v,0);
     const unknownCount=validRecords.filter(r=>!r.person).length;
-    resultData=Object.assign({}, resultData, { allRecords:validRecords, offices, personList, overtimeCount, grandTotal, unknownCount, personCount:personList.length, sourceByOffice, detailByOffice, personByOffice, grandSource, grandPerson });
+    resultData=Object.assign({}, resultData, { allRecords:validRecords, offices, personList, overtimeCount, grandTotal, unknownCount, personCount:personList.length, sourceByOffice, detailByOffice, personByOffice, grandSource, grandPerson,
+        nameAudit: resultData.wb ? auditUnknownNames(resultData.wb, validRecords) : resultData.nameAudit });   // v7.3.2：補名後重稽核
     showResult();
 }
 
@@ -3220,6 +3288,27 @@ function filterByOffice() {
                 ? `<br><span class="recon-ok">● 與彙總表一致：${sc.offices.length} 所逐所相符，總計 ${sc.grandSummary.toLocaleString()} 元</span>`
                 : `<br><span class="recon-fail">■ 與彙總表不符 ${bad.length} 所（彙總表 ${sc.grandSummary.toLocaleString()} / 跑出 ${sc.grandParsed.toLocaleString()}）：${bad.map(o => `${o.office} ${o.summary.toLocaleString()}≠${o.parsed.toLocaleString()}`).join('、')}</span>`;
         }
+    }
+
+    // v7.3.2：外部總額把關——檔名金額（全部檢視時）；兩者都沒有時明講「只做了內部自檢」，避免綠燈誤導
+    const fnt = resultData.fileNameTotal;
+    if (!office && fnt != null) {
+        const gt = Math.round(resultData.grandTotal);
+        summaryBadge += gt === Math.round(fnt)
+            ? `<br><span class="recon-ok">● 與檔名金額一致 ${fnt.toLocaleString()} 元</span>`
+            : `<br><span class="recon-fail">■ 與檔名金額不符 → 檔名 ${fnt.toLocaleString()} / 跑出 ${gt.toLocaleString()}（差 ${(fnt - gt).toLocaleString()}）</span>`;
+    }
+    if (!sc && fnt == null) summaryBadge += `<br><span class="recon-fail">■ 檔案無彙總表、檔名也無金額：只做了內部自檢，無法確認是否漏讀，請人工核對總額</span>`;
+
+    // v7.3.2：無姓名稽核
+    const na = resultData.nameAudit;
+    if (na) {
+        const sus = na.suspects.filter(s => !office || s.office === office);
+        const nUnknown = rawRecords.filter(r => !r.person).length;
+        if (sus.length) summaryBadge += `<br><span class="recon-fail">■ 無姓名中 ${sus.length} 筆來源疑似有姓名：${sus.map(s => `${s.office} ${s.sheet} ${s.amount.toLocaleString()}（${s.hints.join('、')}）`).join('；')}</span>`;
+        const unc = (na.unchecked || []).filter(s => !office || s.office === office);
+        if (unc.length) summaryBadge += `<br><span class="recon-fail">■ 無姓名中 ${unc.length} 筆來源無可讀儲存格（多為掃描圖），無法自動確認，請人工核對</span>`;
+        else if (!sus.length && nUnknown) summaryBadge += `<br><span class="recon-ok">● 無姓名 ${nUnknown} 筆已回查來源，確實無姓名</span>`;
     }
 
     // 資訊列
